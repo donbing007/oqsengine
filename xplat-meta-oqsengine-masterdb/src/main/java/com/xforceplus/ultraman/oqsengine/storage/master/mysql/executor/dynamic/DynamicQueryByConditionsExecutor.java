@@ -120,6 +120,7 @@ public class DynamicQueryByConditionsExecutor
             sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
 
             st.setLong(1, config.getCommitId());
+            st.setLong(2, config.getQueryTime());
 
             checkTimeout(st);
 
@@ -193,6 +194,8 @@ public class DynamicQueryByConditionsExecutor
         sql.append(" FROM ").append(getTableName())
             .append(" WHERE (")
             .append(FieldDefine.COMMITID).append(" >= ?")
+            .append(" AND ")
+            .append(FieldDefine.UPDATE_TIME).append(" < ?")
             .append(" AND ")
             .append(EntityClassHelper.buildEntityClassQuerySql(entityClass))
             .append(")");

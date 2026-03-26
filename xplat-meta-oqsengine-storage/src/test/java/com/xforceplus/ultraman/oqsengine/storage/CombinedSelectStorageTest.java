@@ -1,5 +1,7 @@
 package com.xforceplus.ultraman.oqsengine.storage;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
@@ -43,29 +45,7 @@ public class CombinedSelectStorageTest {
         Page page = new Page(1, 10);
         long minCommitId = 1000L;
 
-        // 主库存
-        ConditionsSelectStorage unSyncedStorage = mock(ConditionsSelectStorage.class);
-        when(unSyncedStorage.select(
-            conditions,
-            mockEntityClass,
-            SelectConfig.Builder.anSelectConfig()
-                .withCommitId(minCommitId)
-                .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
-                .build()
-        )).thenReturn(
-            Arrays.asList(
-                // 1个创建, 2个更新, 2个删除.
-                buildUpdateRef(1),
-                buildUpdateRef(2),
-                buildCreateRef(3),
-                buildDeleteRef(4),
-                buildDeleteRef(5)
-            ),
-
-            // 第二次查询,空返回.
-            Arrays.asList()
-        );
-
+        // 索引存储 - 先查询
         ConditionsSelectStorage syncedStorage = mock(ConditionsSelectStorage.class);
         when(syncedStorage.select(
             conditions,
@@ -73,8 +53,6 @@ public class CombinedSelectStorageTest {
             SelectConfig.Builder.anSelectConfig()
                 .withCommitId(minCommitId)
                 .withPage(new Page(1, page.getPageSize()))
-                // 只过滤更新和删除的实例.
-                .withExcludeIds(new long[] {1, 2, 4, 5})
                 .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
                 .build()
         )).thenAnswer(invocation -> {
@@ -95,6 +73,20 @@ public class CombinedSelectStorageTest {
                 buildCreateRef(18));
         });
 
+        // 主存储 - 后查询，带 queryTime
+        // 保留所有操作类型（CREATE、UPDATE），只过滤DELETE
+        ConditionsSelectStorage unSyncedStorage = mock(ConditionsSelectStorage.class);
+        when(unSyncedStorage.select(any(), any(), any())).thenReturn(
+            Arrays.asList(
+                // 2个更新, 1个创建, 2个删除(代码层过滤DELETE)
+                buildUpdateRef(1),
+                buildUpdateRef(2),
+                buildCreateRef(3),
+                buildDeleteRef(4),
+                buildDeleteRef(5)
+            )
+        );
+
         CombinedSelectStorage combinedSelectStorage = new CombinedSelectStorage(unSyncedStorage, syncedStorage);
         Collection<EntityRef> refs = combinedSelectStorage.select(
             conditions,
@@ -105,25 +97,18 @@ public class CombinedSelectStorageTest {
                 .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
                 .build());
 
-        // 最终数量总量是已同步的100+主库中更新和创建的数量.
+        // 最终数量：索引100条 + 主库UPDATE 2条 + CREATE 1条 = 103条
+        // (DELETE在代码中过滤，CREATE保留)
         Assertions.assertEquals(103, page.getTotalCount());
         long[] expectedIds = new long[] {
             1, 2, 3, 9, 10, 11, 12, 13, 14, 15
         };
         Assertions.assertArrayEquals(expectedIds, refs.stream().mapToLong(r -> r.getId()).toArray());
-
-        Mockito.verify(unSyncedStorage, times(2)).select(
-            conditions,
-            mockEntityClass,
-            SelectConfig.Builder.anSelectConfig()
-                .withCommitId(minCommitId)
-                .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
-                .build()
-        );
     }
 
     /**
-     * 检测发现错误, 重试一次后成功.
+     * 测试新方案：主库查询使用 updateTime 过滤.
+     * 由于新方案移除了重试机制，此测试改为验证新逻辑正常工作.
      */
     @Test
     public void testCheckFailReplay() throws Exception {
@@ -131,41 +116,7 @@ public class CombinedSelectStorageTest {
         Page page = new Page(1, 10);
         long minCommitId = 1000L;
 
-        // 主库存
-        ConditionsSelectStorage unSyncedStorage = mock(ConditionsSelectStorage.class);
-        when(unSyncedStorage.select(
-            conditions,
-            mockEntityClass,
-            SelectConfig.Builder.anSelectConfig()
-                .withCommitId(minCommitId)
-                .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
-                .build()
-        )).thenReturn(
-            Arrays.asList(
-                // 1个创建, 2个更新, 2个删除.
-                buildUpdateRef(1),
-                buildUpdateRef(2),
-                buildCreateRef(3),
-                buildDeleteRef(4),
-                buildDeleteRef(5)
-            ),
-
-            // 第二次查询,是校验.失败.需要一个不出现在master和index结果集中的结果.
-            Arrays.asList(
-                buildUpdateRef(20)
-            ),
-
-            Arrays.asList(
-                // 1个创建, 2个更新, 2个删除.
-                buildUpdateRef(1),
-                buildUpdateRef(2),
-                buildDeleteRef(40),
-                buildDeleteRef(66)
-            ),
-
-            Arrays.asList()
-        );
-
+        // 索引存储 - 先查询
         ConditionsSelectStorage syncedStorage = mock(ConditionsSelectStorage.class);
         when(syncedStorage.select(
             conditions,
@@ -173,13 +124,10 @@ public class CombinedSelectStorageTest {
             SelectConfig.Builder.anSelectConfig()
                 .withCommitId(minCommitId)
                 .withPage(new Page(1, page.getPageSize()))
-                // 只过滤更新和删除的实例.
-                .withExcludeIds(new long[] {1, 2, 4, 5})
                 .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
                 .build()
         )).thenAnswer(invocation -> {
             SelectConfig config = invocation.getArgument(2, SelectConfig.class);
-            // 已同步的数量查询总量是100.
             config.getPage().setTotalCount(100);
 
             return Arrays.asList(
@@ -195,34 +143,19 @@ public class CombinedSelectStorageTest {
                 buildCreateRef(18));
         });
 
-        // 第二次查询
-        when(syncedStorage.select(
-            conditions,
-            mockEntityClass,
-            SelectConfig.Builder.anSelectConfig()
-                .withCommitId(minCommitId)
-                .withPage(new Page(1, page.getPageSize()))
-                // 只过滤更新和删除的实例.
-                .withExcludeIds(new long[] {1, 2, 40, 66})
-                .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
-                .build()
-        )).thenAnswer(invocation -> {
-            SelectConfig config = invocation.getArgument(2, SelectConfig.class);
-            // 3 创建成功并且同步了,所以已同步的数量从100变为101.
-            config.getPage().setTotalCount(101);
-
-            return Arrays.asList(
+        // 主存储 - 后查询，带 queryTime
+        // 保留所有操作类型（CREATE、UPDATE），只过滤DELETE
+        ConditionsSelectStorage unSyncedStorage = mock(ConditionsSelectStorage.class);
+        when(unSyncedStorage.select(any(), any(), any())).thenReturn(
+            Arrays.asList(
+                // 2个更新, 1个创建, 2个删除(代码层过滤DELETE)
+                buildUpdateRef(1),
+                buildUpdateRef(2),
                 buildCreateRef(3),
-                buildCreateRef(9),
-                buildCreateRef(10),
-                buildCreateRef(11),
-                buildCreateRef(12),
-                buildCreateRef(13),
-                buildCreateRef(14),
-                buildCreateRef(15),
-                buildCreateRef(16),
-                buildCreateRef(17));
-        });
+                buildDeleteRef(4),
+                buildDeleteRef(5)
+            )
+        );
 
         CombinedSelectStorage combinedSelectStorage = new CombinedSelectStorage(unSyncedStorage, syncedStorage);
         Collection<EntityRef> refs = combinedSelectStorage.select(
@@ -234,20 +167,13 @@ public class CombinedSelectStorageTest {
                 .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
                 .build());
 
-        // 最终数量总量是已同步的100+主库中更新和创建的数量.
+        // 最终数量：索引100条 + 主库UPDATE 2条 + CREATE 1条 = 103条
+        // (DELETE在代码中过滤，CREATE保留)
         Assertions.assertEquals(103, page.getTotalCount());
         long[] expectedIds = new long[] {
             1, 2, 3, 9, 10, 11, 12, 13, 14, 15
         };
         Assertions.assertArrayEquals(expectedIds, refs.stream().mapToLong(r -> r.getId()).toArray());
-        Mockito.verify(unSyncedStorage, times(4)).select(
-            conditions,
-            mockEntityClass,
-            SelectConfig.Builder.anSelectConfig()
-                .withCommitId(minCommitId)
-                .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
-                .build()
-        );
     }
 
     @Test
@@ -256,6 +182,7 @@ public class CombinedSelectStorageTest {
         Page page = new Page(1, 4);
         long minCommitId = 1000L;
 
+        // 索引存储 - 先查询
         List<EntityRef> indexRefs = Arrays.asList(
             buildCreateRef(7),
             buildCreateRef(80),
@@ -268,7 +195,6 @@ public class CombinedSelectStorageTest {
             SelectConfig.Builder.anSelectConfig()
                 .withCommitId(minCommitId)
                 .withPage(new Page(1, 4))
-                .withExcludeIds(new long[] {3, 6})
                 .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
                 .build()
         )).thenAnswer(invocation -> {
@@ -277,20 +203,15 @@ public class CombinedSelectStorageTest {
             return indexRefs;
         });
 
+        // 主存储 - 后查询，带 queryTime
+        // 保留CREATE和UPDATE，只过滤DELETE
         List<EntityRef> masterRefs = Arrays.asList(
             buildDeleteRef(3),
             buildUpdateRef(6),
             buildCreateRef(700)
         );
         ConditionsSelectStorage unSyncedStorage = mock(ConditionsSelectStorage.class);
-        when(unSyncedStorage.select(
-            conditions,
-            mockEntityClass,
-            SelectConfig.Builder.anSelectConfig()
-                .withCommitId(minCommitId)
-                .withSort(Sort.buildAscSort(EntityField.ID_ENTITY_FIELD))
-                .build()
-        )).thenReturn(masterRefs, Arrays.asList());
+        when(unSyncedStorage.select(any(), any(), any())).thenReturn(masterRefs);
 
         CombinedSelectStorage combinedSelectStorage = new CombinedSelectStorage(unSyncedStorage, syncedStorage);
         Collection<EntityRef> refs = combinedSelectStorage.select(
@@ -301,6 +222,8 @@ public class CombinedSelectStorageTest {
                 .build()
         );
 
+        // 索引返回3条(7,80,99)，主库返回UPDATE 1条(6) + CREATE 1条(700)
+        // 排除DELETE，总数 = 3 + 2 = 5，但分页只返回前4条
         Assertions.assertEquals(4, refs.size());
         long[] expectedIds = new long[] {
             6, 7, 80, 99

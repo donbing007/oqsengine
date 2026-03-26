@@ -2,7 +2,6 @@ package com.xforceplus.ultraman.oqsengine.storage;
 
 import static java.util.stream.Collectors.toList;
 
-import com.xforceplus.ultraman.oqsengine.common.debug.Debug;
 import com.xforceplus.ultraman.oqsengine.pojo.define.OperationType;
 import com.xforceplus.ultraman.oqsengine.pojo.dto.EntityRef;
 import com.xforceplus.ultraman.oqsengine.pojo.dto.conditions.Conditions;
@@ -21,11 +20,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
-import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
@@ -58,16 +53,6 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
     private TransactionManager transactionManager;
 
     private CommitIdStatusService commitIdStatusService;
-
-    /*
-    检测失败后重试的次数.
-     */
-    private static final int REPLAY_NUMBER = 200;
-
-    /*
-    检测失败重试前的等待毫秒.
-     */
-    private static final long REPLAY_WAIT_MS = 500;
 
     /**
      * 构造一个联合查询.
@@ -103,32 +88,7 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
     @Override
     public Collection<EntityRef> select(Conditions conditions, IEntityClass entityClass, SelectConfig config)
         throws SQLException {
-
-        Collection<EntityRef> refs = doSelect(conditions, entityClass, config);
-
-        // 检测失败,进入重试流程.
-        if (refs == null) {
-
-            for (int i = 0; i < REPLAY_NUMBER; i++) {
-                if (logger.isWarnEnabled()) {
-                    logger.warn("Query detected failure, wait {} milliseconds and try again.", REPLAY_WAIT_MS);
-                }
-
-                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(REPLAY_WAIT_MS));
-
-                refs = doSelect(conditions, entityClass, config);
-
-                if (refs != null) {
-                    return refs;
-                }
-            }
-
-            // 尝试了所有的次数,仍然失败.
-            throw new SQLException("Query failed and cannot be calibrated.");
-
-        } else {
-            return refs;
-        }
+        return doSelect(conditions, entityClass, config);
     }
 
     /*
@@ -147,40 +107,10 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
          */
         long commitId = this.buildQueryCommitId(config);
 
-        Collection<EntityRef> masterRefs;
-        if (commitId > 0) {
-            SelectConfig masterSelectConfig = SelectConfig.Builder.anSelectConfig()
-                .withSort(sort)
-                .withSecondarySort(secondSort)
-                .withThirdSort(thirdSort)
-                .withCommitId(commitId)
-                .withDataAccessFitlerCondtitons(filterCondition)
-                .build();
-            masterRefs = unSyncStorage.select(conditions, entityClass, masterSelectConfig);
-        } else {
-            masterRefs = Collections.emptyList();
-        }
+        long queryTime = System.currentTimeMillis();
 
-        // 原始分页信息.
         Page page = config.getPage();
 
-        /*
-        此为模似两次查询之间的间隔,由外部调用控制设定.
-         */
-        if (logger.isDebugEnabled()) {
-            if (Debug.needMasterAndIndexSelectWait()) {
-                logger.debug("It is found that Debug needs to block after the master query ends.");
-            }
-        }
-        Debug.awaitNoticeMasterAndIndexSelect();
-
-        // 主库中查询到发生更新或者被删除的实例标识,需要在索引中排除.
-        long[] masterUpdateOrDeleteIds = masterRefs.stream()
-            .filter(r -> OperationType.UPDATE.getValue() == r.getOp() || OperationType.DELETE.getValue() == r.getOp())
-            .mapToLong(r -> r.getId())
-            .toArray();
-
-        // 索引查询使用Page,防止修改传入的Page.
         Page indexPage = createIndexPage(page, 0F);
         SelectConfig indexSelectConfig = SelectConfig.Builder.anSelectConfig()
             .withSort(sort)
@@ -188,9 +118,23 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
             .withThirdSort(thirdSort)
             .withPage(indexPage)
             .withDataAccessFitlerCondtitons(filterCondition)
-            .withExcludeIds(masterUpdateOrDeleteIds)
             .withCommitId(commitId).build();
         Collection<EntityRef> indexRefs = syncedStorage.select(conditions, entityClass, indexSelectConfig);
+
+        Collection<EntityRef> masterRefs;
+        if (commitId > 0) {
+            SelectConfig masterSelectConfig = SelectConfig.Builder.anSelectConfig()
+                .withSort(sort)
+                .withSecondarySort(secondSort)
+                .withThirdSort(thirdSort)
+                .withCommitId(commitId)
+                .withQueryTime(queryTime)
+                .withDataAccessFitlerCondtitons(filterCondition)
+                .build();
+            masterRefs = unSyncStorage.select(conditions, entityClass, masterSelectConfig);
+        } else {
+            masterRefs = Collections.emptyList();
+        }
 
         if (logger.isDebugEnabled()) {
             logger.debug(
@@ -202,72 +146,24 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
             );
         }
 
-        /*
-        再次查询,验证在主库和索引之间是否有对象被"更新".
-        如果有那将重新查询,如果没有那表示查询成功.
-        因为更新有可能被"卡"在两次提交之间,造成被更新对象主库和索引根据提交号规则都查询不到.
-        例如: 当前有数据 1, 2, 3 提交号分别为10.
-          1. 查询开始, 当前最小提交号为10.
-          2. 主库使用 >= 10 无法查询到 1, 2, 3.
-          3. 另外的事务更新并提交了 3, 3 这个数据的提交号变为了 11.
-          4. 索引使用 < 10 查询, 由于3的提交号已经是11了也查询不到了.
-         这里就是检测可能的 3 "丢失"的情况.
-         */
-        CheckPackage checkPackage = new CheckPackage(
-            conditions,
-            entityClass,
-            SelectConfig.Builder.anSelectConfig()
-                .withSort(sort)
-                .withSecondarySort(secondSort)
-                .withThirdSort(thirdSort)
-                .withCommitId(commitId)
-                .withDataAccessFitlerCondtitons(filterCondition)
-                .withIgnoredOperation(OperationType.DELETE)
-                .withIgnoredOperation(OperationType.CREATE)
-                .build(),
-            masterRefs, indexRefs);
-        if (checkOmission(checkPackage)) {
-            return null;
-        }
-
-        /*
-        以主库为标准,去除索引中所有 EntityRef.getId() 相同的实例.
-        最终结果是索引中只包含主库中查询不到的结果.
-        */
         if (!masterRefs.isEmpty()) {
+            Collection<EntityRef> masterRefsFinal = masterRefs;
             if (!indexRefs.isEmpty()) {
-                // 主库ref速查表.
-                Map<Long, EntityRef> masterRefTable =
-                    masterRefs.stream().collect(Collectors.toMap(r -> r.getId(), r -> r, (r0, r1) -> r0));
-
-                /*
-                op 状态只有主库查询结果中有效,索引中不含有OP操作.
-                所以此处判断EntityRef状态仍需要从主库结果中判断.
-                 */
-                indexRefs = indexRefs.stream().filter(r -> {
-                    EntityRef masterRef = masterRefTable.get(r.getId());
-                    if (masterRef != null) {
-                        return false;
-                    } else {
-                        return true;
-                    }
-                }).collect(toList());
+                indexRefs = indexRefs.stream()
+                    .filter(idxRef -> masterRefsFinal.stream().noneMatch(m -> m.getId() == idxRef.getId()))
+                    .collect(toList());
             }
-            // 主库存中去除被删除的实例.
-            masterRefs =
-                masterRefs.stream().filter(r -> r.getOp() != OperationType.DELETE.getValue()).collect(toList());
+            masterRefs = masterRefsFinal.stream()
+                .filter(r -> r.getOp() != OperationType.DELETE.getValue())
+                .collect(toList());
         }
 
-        /*
-        总数计算 = 索引总量(不包含主库更新和删除数量) + 主库创建更新数量(不包含删除实例数量).
-         */
         long totalSize = indexPage.getTotalCount() + masterRefs.size();
         page.setTotalCount(totalSize < 0 ? 0 : totalSize);
         if (page.isEmptyPage() || !page.hasNextPage()) {
             return Collections.emptyList();
         }
 
-        // 排序.修正可能的空值,以方便排序.
         Sort[] sorts = buildSorts(config);
         if (!indexRefs.isEmpty()) {
             fixNullSortValue(indexRefs, sorts);
@@ -276,7 +172,6 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
             fixNullSortValue(masterRefs, sorts);
         }
 
-        // 合并索引和主库(包含创建,更新和删除的所有对象)
         Stream<EntityRef> combinedRefStream = Stream.concat(indexRefs.stream(), masterRefs.stream());
         combinedRefStream = sort(combinedRefStream, sorts);
 
@@ -286,50 +181,6 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
         skips = skips < 0 ? 0 : skips;
         Collection<EntityRef> combinedRefs = combinedRefStream.skip(skips).limit(pageSize).collect(toList());
         return combinedRefs;
-    }
-
-    /*
-    false 表示没有遗漏.
-    true 表示有遗漏.
-     */
-    private boolean checkOmission(CheckPackage checkPackage) throws SQLException {
-        Collection<EntityRef> refs =
-            unSyncStorage.select(checkPackage.getConditions(), checkPackage.getEntityClass(), checkPackage.getConfig());
-
-        if (refs.isEmpty()) {
-            return false;
-        }
-
-        // KEY=实体ID, Value=在master或者index结果集中被检测到的次数.
-        Map<Long, Integer> refTable =
-            refs.stream().collect(Collectors.toMap(r -> r.getId(), r -> 0));
-
-        checkPackage.getMasterRefs().stream().forEach(r -> {
-            Integer number = refTable.get(r.getId());
-            if (number != null) {
-                refTable.put(r.getId(), ++number);
-            }
-        });
-
-        checkPackage.getIndexRefs().stream().forEach(r -> {
-            Integer number = refTable.get(r.getId());
-            if (number != null) {
-                refTable.put(r.getId(), ++number);
-            }
-        });
-
-        // 统计所有检测到次数为0的数量.
-        for (int number : refTable.values()) {
-            if (number == 0) {
-                /*
-                某个实例的被检测到的次数为0,表示两次查询之间有新的实例被更新.
-                且查询可能遗漏了这个实例.
-                 */
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private Stream<EntityRef> sort(Stream<EntityRef> refStream, Sort[] sorts) {
@@ -571,43 +422,5 @@ public class CombinedSelectStorage implements ConditionsSelectStorage {
         }
 
         return minUnSyncCommitId;
-    }
-
-    // 校验包
-    private static class CheckPackage {
-        private Conditions conditions;
-        private IEntityClass entityClass;
-        private SelectConfig config;
-        private Collection<EntityRef> masterRefs;
-        private Collection<EntityRef> indexRefs;
-
-        public CheckPackage(Conditions conditions, IEntityClass entityClass, SelectConfig config,
-                            Collection<EntityRef> masterRefs, Collection<EntityRef> indexRefs) {
-            this.conditions = conditions;
-            this.entityClass = entityClass;
-            this.config = config;
-            this.masterRefs = masterRefs;
-            this.indexRefs = indexRefs;
-        }
-
-        public Conditions getConditions() {
-            return conditions;
-        }
-
-        public IEntityClass getEntityClass() {
-            return entityClass;
-        }
-
-        public SelectConfig getConfig() {
-            return config;
-        }
-
-        public Collection<EntityRef> getMasterRefs() {
-            return masterRefs;
-        }
-
-        public Collection<EntityRef> getIndexRefs() {
-            return indexRefs;
-        }
     }
 }

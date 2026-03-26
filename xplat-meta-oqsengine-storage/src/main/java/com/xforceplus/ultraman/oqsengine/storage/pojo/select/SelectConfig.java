@@ -23,6 +23,7 @@ import java.util.Set;
 public class SelectConfig implements Serializable {
 
     private long commitId;
+    private long queryTime = Long.MAX_VALUE;
     private Sort sort;
     private Sort secondarySort;
     private Sort thirdSort;
@@ -38,6 +39,10 @@ public class SelectConfig implements Serializable {
 
     public long getCommitId() {
         return commitId;
+    }
+
+    public long getQueryTime() {
+        return queryTime;
     }
 
     public Sort getSort() {
@@ -116,6 +121,7 @@ public class SelectConfig implements Serializable {
      */
     public static final class Builder {
         private long commitId = 0;
+        private long queryTime = Long.MAX_VALUE;
         private Sort sort = Sort.buildOutOfSort();
         private Sort secondarySort = Sort.buildOutOfSort();
         private Sort thirdSort = Sort.buildOutOfSort();
@@ -135,6 +141,11 @@ public class SelectConfig implements Serializable {
 
         public Builder withCommitId(long commitId) {
             this.commitId = commitId;
+            return this;
+        }
+
+        public Builder withQueryTime(long queryTime) {
+            this.queryTime = queryTime;
             return this;
         }
 
@@ -227,6 +238,7 @@ public class SelectConfig implements Serializable {
             selectConfig.secondarySort = this.secondarySort;
             selectConfig.thirdSort = this.thirdSort;
             selectConfig.commitId = this.commitId;
+            selectConfig.queryTime = this.queryTime;
             selectConfig.page = this.page;
             selectConfig.excludedIds = this.excludedIds;
             selectConfig.facet = this.facet;
